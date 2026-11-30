@@ -103,7 +103,6 @@ def build_anchor(anchor_type, image):
 
 
 # MAIN TIMELINE PROCESSING
-
 def vary_timeline(
     timeline,
     side_flip_threshold=210.0,
@@ -320,7 +319,28 @@ def vary_timeline(
             current_side = new_side
             time_since_flip = 0.0
             t = cursor
-            remaining = 0.0
+            consumed = (2.0 * local_crossfade) + local_anchor
+            remaining = max(0.0, remaining - consumed)
+
+    expected_duration = max(
+        float(entry["start"]) + float(entry["duration"])
+        for entry in timeline
+    )
+    cursor = 0.0
+    for index, entry in enumerate(varied):
+        start = float(entry["start"])
+        duration = float(entry["duration"])
+        if abs(start - cursor) > EPS:
+            raise ValueError(
+                f"Varied timeline has a gap or overlap at entry {index}: "
+                f"expected {cursor:.3f}s, got {start:.3f}s."
+            )
+        cursor = start + duration
+    if abs(cursor - expected_duration) > EPS:
+        raise ValueError(
+            "Varied timeline duration does not match the source timeline: "
+            f"{cursor:.3f}s vs {expected_duration:.3f}s."
+        )
 
     return varied
 

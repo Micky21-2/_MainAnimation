@@ -38,6 +38,33 @@ def run(cmd):
     subprocess.run(cmd, check=True)
 
 
+def crop_black_borders(image_path: str, threshold: int = 15, min_ratio: float = 0.01):
+    """Remove pillarbox / letterbox black bars from an extracted frame."""
+    try:
+        import cv2
+        import numpy as np
+        img = cv2.imread(image_path)
+        if img is None:
+            return
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape
+        row_mask = (gray > threshold).mean(axis=1) > min_ratio
+        col_mask = (gray > threshold).mean(axis=0) > min_ratio
+        if not np.any(row_mask) or not np.any(col_mask):
+            return
+        y_min, y_max = np.where(row_mask)[0][[0, -1]]
+        x_min, x_max = np.where(col_mask)[0][[0, -1]]
+        if x_min > 8 or y_min > 8 or (w - 1 - x_max) > 8 or (h - 1 - y_max) > 8:
+            crop_w = int(x_max + 1 - x_min)
+            crop_h = int(y_max + 1 - y_min)
+            crop_w -= crop_w % 2
+            crop_h -= crop_h % 2
+            cropped = img[y_min:y_min+crop_h, x_min:x_min+crop_w]
+            cv2.imwrite(image_path, cropped)
+    except Exception as e:
+        print(f"  Warning: auto-crop failed for {image_path}: {e}")
+
+
 def extract_frame(video_path: str, timestamp: float, output_path: str):
     """Grab a single frame from video_path at timestamp seconds."""
     cmd = [
@@ -49,6 +76,7 @@ def extract_frame(video_path: str, timestamp: float, output_path: str):
         output_path,
     ]
     run(cmd)
+    crop_black_borders(output_path)
 
 
 def extract_clip(video_path: str, start: float, duration: float, output_path: str):
@@ -79,6 +107,46 @@ def load_segments(csv_path: str):
                 "type": row["type"] if has_type else "slide",
             })
     return segments
+
+
+def align_last_segment_to_video_end(segments, video_duration, tolerance=1.5):
+    if not segments:
+        raise ValueError("No timeline segments were found.")
+    if video_duration <= 0:
+        raise ValueError("Source video duration must be greater than zero.")
+
+    last = segments[-1]
+    difference = video_duration - last["end_sec"]
+    if abs(difference) > tolerance:
+        raise ValueError(
+            "Detected timeline does not reach the source-video end: "
+            f"last segment ends at {last['end_sec']:.3f}s, video duration is "
+            f"{video_duration:.3f}s."
+        )
+    if video_duration <= last["start_sec"]:
+        raise ValueError("The final segment starts at or after video end.")
+
+    last["end_sec"] = video_duration
+    last["duration_sec"] = video_duration - last["start_sec"]
+
+
+def get_video_duration(path):
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return float(result.stdout.strip())
 
 
 def main():
@@ -113,6 +181,10 @@ def main():
     if not segments:
         print("ERROR: no segments found in CSV.")
         exit(1)
+    align_last_segment_to_video_end(
+        segments,
+        get_video_duration(args.source_video),
+    )
 
     timeline = []
 

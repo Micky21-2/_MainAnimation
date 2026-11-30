@@ -3,11 +3,10 @@
 
 """
 Pipeline Architecture:
-- Segment 1: Image1 (first) -> Image2 (last)  + Audio[0-20s]
-- Segment 2: Image2 (first) -> Image2 (last)  + Audio[20-40s]
-- Segment 3: Image2 (first) -> Image2 (last)  + Audio[40-60s]
+- Segment 1: Image1 (first) -> Image2 (last) + one adaptive audio interval
+- Later segments: Image2 (first) -> Image2 (last) + one adaptive audio interval
 - ...
-- SegmentN: Image2 (first) -> Image2 (last)  + Audio[duration]
+- No audio segment is longer than 25 seconds
 
 Result: Smooth first transition, then stable Image2 throughout rest of presentation.
 
@@ -20,11 +19,18 @@ import time
 import json
 import shutil
 import argparse
+import hashlib
 import requests
 import subprocess
 from pathlib import Path
 import random
 import secrets
+
+from speaker_segments import (
+    MAX_SEGMENT_SECONDS,
+    build_segment_plan,
+)
+from align_animation import align_animation_segments
 
 
 
@@ -36,8 +42,6 @@ COMFYUI_URL = "http://127.0.0.1:8188"
 
 FIXED_SEED = 11395556
 
-
-SEGMENT_SECS = 20  # Audio segment duration
 
 WIDTH = 720
 HEIGHT = 1080
@@ -59,6 +63,11 @@ NEGATIVE_PROMPT = (
     "closed mouth, no lip movement, static face, expressionless, "
     "stiff motion, frozen pose, no movement, rigid, white background"
     "Four fingers, three fingers, button in the coat, white noise"
+)
+
+LISTENING_PROMPT = (
+    "A professor is listening attentively with their mouth closed, subtle natural "
+    "movement, and occasional gentle nods. The background is white."
 )
 
 
@@ -95,71 +104,67 @@ def get_audio_duration(audio_path: str) -> float:
     raise RuntimeError("Could not determine audio duration.")
 
 
-def split_audio(audio_path: str, segment_secs: int, out_dir: str):
-    """Split audio into chunks of segment_secs duration"""
-    os.makedirs(out_dir, exist_ok=True)
-    
-    duration = get_audio_duration(audio_path)
-    chunks = []
-    start = 0.0
-    idx = 0
-    
-    total = int(duration / segment_secs) + 1
-    print(f"\n[1/4] Splitting audio into ~{total} chunks ({segment_secs}s each)")
-    
-    while start < duration:
-        out_path = os.path.join(out_dir, f"chunk_{idx:04d}.wav")
-        
-        if not os.path.exists(out_path):
-            actual_duration = min(segment_secs, duration - start)
-            
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-loglevel", "error",
-                "-i", audio_path,
-                "-ss", str(start),
-                "-t", str(actual_duration),
-                "-acodec", "pcm_s16le",
-                "-ar", "44100",
-                "-ac", "2",
-                out_path,
-            ]
-            
-            run(cmd)
-        
-        try:
-            test = subprocess.run(
-                [
-                    "ffprobe",
-                    "-v", "error",
-                    "-show_entries", "format=duration",
-                    "-of", "default=noprint_wrappers=1:nokey=1",
-                    out_path,
-                ],
-                capture_output=True,
-                text=True,
-                check=True
-            )
-            
-            duration_check = float(test.stdout.strip())
-            
-            if duration_check > 1.0:
-                chunks.append((out_path, start))
-            else:
-                print(f"Skipping short chunk {idx}")
-                os.remove(out_path)
-        
-        except Exception:
-            print(f"Skipping invalid chunk {idx}")
-            if os.path.exists(out_path):
-                os.remove(out_path)
-        
-        start += segment_secs
-        idx += 1
-    
-    print(f"Ready {len(chunks)} chunks")
-    return chunks
+def extract_audio_chunk(audio_path: str, start: float, end: float, out_path: str) -> None:
+    """Write an exact source-audio interval as a WAV chunk."""
+    duration = end - start
+    if duration <= 0 or duration > MAX_SEGMENT_SECONDS + 1e-6:
+        raise ValueError(f"Invalid audio chunk duration: {duration:.6f}s.")
+    run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-i",
+            audio_path,
+            "-ss",
+            f"{start:.9f}",
+            "-t",
+            f"{duration:.9f}",
+            "-acodec",
+            "pcm_s16le",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            out_path,
+        ]
+    )
+    actual_duration = get_audio_duration(out_path)
+    if actual_duration > MAX_SEGMENT_SECONDS + 1e-6:
+        raise RuntimeError(
+            f"Extracted audio chunk exceeds {MAX_SEGMENT_SECONDS:g}s: "
+            f"{actual_duration:.6f}s."
+        )
+
+
+def create_silent_audio(duration: float, out_path: str) -> None:
+    """Create silent conditioning audio while retaining real audio for final muxing."""
+    if duration <= 0:
+        raise ValueError("Silent conditioning duration must be greater than zero.")
+    run(
+        [
+            "ffmpeg",
+            "-y",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-t",
+            f"{duration:.9f}",
+            "-acodec",
+            "pcm_s16le",
+            out_path,
+        ]
+    )
+    actual_duration = get_audio_duration(out_path)
+    if actual_duration > MAX_SEGMENT_SECONDS + 1e-6:
+        raise RuntimeError(
+            f"Silent conditioning chunk exceeds {MAX_SEGMENT_SECONDS:g}s: "
+            f"{actual_duration:.6f}s."
+        )
 
 
 def upload_file_to_comfyui(file_path: str):
@@ -195,6 +200,8 @@ def clear_comfyui_inputs(comfyui_input_dir: str):
     """Clear temporary input files"""
     for f in Path(comfyui_input_dir).glob("chunk_*"):
         f.unlink()
+    for f in Path(comfyui_input_dir).glob("silent_*"):
+        f.unlink()
     for f in Path(comfyui_input_dir).glob("image_*"):
         f.unlink()
 
@@ -214,9 +221,16 @@ def build_fl2v_workflow(
     """
     Build First-Last Frame to Video workflow with custom audio.
     """
-    
+    if duration_seconds <= 0 or duration_seconds > MAX_SEGMENT_SECONDS:
+        raise ValueError(
+            f"Video segment duration must be in (0, {MAX_SEGMENT_SECONDS:g}] seconds."
+        )
+
     # Calculate frame count from duration
-    frame_count = int(duration_seconds * FPS) + 1
+    frame_count = min(
+        max(1, int(duration_seconds * FPS) + 1),
+        int(MAX_SEGMENT_SECONDS * FPS),
+    )
     
     return {
         # INPUTS: IMAGES AND AUDIO        
@@ -781,12 +795,12 @@ def main():
     
     parser.add_argument(
         "--image1",
-        required=True,
+        default=None,
         help="First image (used in first segment)"
     )
     parser.add_argument(
         "--image2",
-        required=True,
+        default=None,
         help="Second image (used in first segment as last frame, and all other segments)"
     )
     parser.add_argument(
@@ -801,7 +815,7 @@ def main():
     )
     parser.add_argument(
         "--comfy-output-dir",
-        required=True,
+        default=None,
         help="ComfyUI output directory"
     )
     parser.add_argument(
@@ -834,63 +848,178 @@ def main():
     parser.add_argument(
         "--segment-secs",
         type=int,
-        default=20,
-        help="Audio segment duration in seconds (default: 20)"
+        default=25,
+        help="Maximum audio segment duration in seconds (hard maximum: 25)"
+    )
+    parser.add_argument(
+        "--speaker-timeline",
+        default=None,
+        help="Speaker-verification JSON timeline on the source-audio timeline"
+    )
+    parser.add_argument(
+        "--speaker-cutlist",
+        default=None,
+        help="Pause-removal cutlist mapping source audio to processed audio"
+    )
+    parser.add_argument(
+        "--source-audio",
+        default=None,
+        help="Original audio path used to verify timeline/cutlist identity"
+    )
+    parser.add_argument(
+        "--plan-only",
+        action="store_true",
+        help="Build and validate the segment plan without contacting ComfyUI"
+    )
+    parser.add_argument(
+        "--plan-output",
+        default=None,
+        help="Optional JSON path for the segment-plan manifest"
     )
     
     args = parser.parse_args()
 
     COMFYUI_URL = args.comfyui_url
     
-    # Verify images exist
-    if not os.path.exists(args.image1):
-        print(f"ERROR: Image1 not found: {args.image1}")
-        exit(1)
-    if not os.path.exists(args.image2):
-        print(f"ERROR: Image2 not found: {args.image2}")
-        exit(1)
-    
     # Verify audio exists
     if not os.path.exists(args.audio):
         print(f"ERROR: Audio file not found: {args.audio}")
-        exit(1)
+        raise FileNotFoundError(f"Audio file not found: {args.audio}")
+    if args.segment_secs <= 0 or args.segment_secs > MAX_SEGMENT_SECONDS:
+        parser.error(
+            f"--segment-secs must be between 1 and {MAX_SEGMENT_SECONDS:g} seconds."
+        )
+    if args.speaker_cutlist and not args.speaker_timeline:
+        parser.error("--speaker-cutlist requires --speaker-timeline.")
+    if not args.plan_only:
+        if not args.comfy_output_dir:
+            parser.error("--comfy-output-dir is required unless --plan-only is set.")
+        if not args.image1 or not os.path.exists(args.image1):
+            raise FileNotFoundError(f"Image1 not found: {args.image1}")
+        if not args.image2 or not os.path.exists(args.image2):
+            raise FileNotFoundError(f"Image2 not found: {args.image2}")
     
     # Create directories
     work_dir = os.path.join(args.work_dir, args.run_name)
-    audio_dir = os.path.join(work_dir, "audio_chunks")
-    videos_dir = os.path.join(work_dir, "segments")
-    
-    output = os.path.join(args.output_dir, args.run_name, "final.mp4")
-    
-    os.makedirs(audio_dir, exist_ok=True)
-    os.makedirs(videos_dir, exist_ok=True)
-    os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
-    
+    os.makedirs(work_dir, exist_ok=True)
+
+    audio_duration = get_audio_duration(args.audio)
+    if args.speaker_timeline and not os.path.exists(args.speaker_timeline):
+        raise FileNotFoundError(f"Speaker timeline not found: {args.speaker_timeline}")
+    if args.speaker_cutlist and not os.path.exists(args.speaker_cutlist):
+        raise FileNotFoundError(f"Speaker cutlist not found: {args.speaker_cutlist}")
+
+    segment_plan = build_segment_plan(
+        audio_duration=audio_duration,
+        max_segment_seconds=args.segment_secs,
+        timeline_path=args.speaker_timeline,
+        cutlist_path=args.speaker_cutlist,
+        source_audio_path=args.source_audio,
+    )
+    plan_payload = {
+        "audio_file": os.path.abspath(args.audio),
+        "audio_duration_seconds": audio_duration,
+        "max_segment_seconds": args.segment_secs,
+        "speaker_timeline": (
+            os.path.abspath(args.speaker_timeline)
+            if args.speaker_timeline
+            else None
+        ),
+        "speaker_cutlist": (
+            os.path.abspath(args.speaker_cutlist)
+            if args.speaker_cutlist
+            else None
+        ),
+        "segments": segment_plan,
+    }
+    plan_json = json.dumps(plan_payload, sort_keys=True, separators=(",", ":"))
+    plan_hash = hashlib.sha256(plan_json.encode("utf-8")).hexdigest()[:12]
+    plan_output = args.plan_output or os.path.join(
+        work_dir,
+        f"segment_plan_{plan_hash}.json",
+    )
+    os.makedirs(os.path.dirname(os.path.abspath(plan_output)), exist_ok=True)
+    with open(plan_output, "w", encoding="utf-8") as plan_file:
+        json.dump(plan_payload, plan_file, indent=2)
+
     print("LTX-2.3 Two-Image Video Pipeline")
     print("First Transition + Stable Content")
-    print(f"Image 1 (first): {os.path.basename(args.image1)}")
-    print(f"Image 2 (main):  {os.path.basename(args.image2)}")
-    print(f"Audio duration: {get_audio_duration(args.audio):.1f} seconds")
-    print(f"Segment duration: {args.segment_secs} seconds")
-    
-    # Split audio into chunks
-    chunks = split_audio(args.audio, args.segment_secs, audio_dir)
+    print(f"Audio duration: {audio_duration:.1f} seconds")
+    print(f"Maximum segment duration: {args.segment_secs} seconds")
+    print(f"Planned segments: {len(segment_plan)}")
+    print(f"Speaker timeline: {args.speaker_timeline or 'not supplied'}")
+    print(f"Segment plan: {plan_output}")
+
+    if args.plan_only:
+        mode_counts = {}
+        for segment in segment_plan:
+            mode_counts[segment["animation_mode"]] = (
+                mode_counts.get(segment["animation_mode"], 0) + 1
+            )
+        print(f"Animation modes: {mode_counts}")
+        print("Plan validation complete; ComfyUI was not contacted.")
+        return
+
+    audio_dir = os.path.join(work_dir, f"audio_chunks_{plan_hash}")
+    conditioning_dir = os.path.join(work_dir, f"conditioning_audio_{plan_hash}")
+    videos_dir = os.path.join(work_dir, f"segments_{plan_hash}")
+    output = os.path.join(args.output_dir, args.run_name, "final.mp4")
+
+    for directory in (audio_dir, conditioning_dir, videos_dir):
+        os.makedirs(directory, exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+
+    chunks = []
+    print(f"\n[1/4] Extracting {len(segment_plan)} adaptive audio chunks...")
+    for segment in segment_plan:
+        index = segment["index"]
+        audio_chunk = os.path.join(audio_dir, f"chunk_{index:04d}.wav")
+        extract_audio_chunk(
+            args.audio,
+            segment["start"],
+            segment["end"],
+            audio_chunk,
+        )
+        conditioning_audio = audio_chunk
+        chunks.append(
+            {
+                **segment,
+                "audio_chunk": audio_chunk,
+                "conditioning_audio": conditioning_audio,
+            }
+        )
     
     generated_videos = []
     
     # Check for existing segments to resume
     existing_segments = sorted(Path(videos_dir).glob("segment_*.mp4"))
+    existing_indices = [
+        int(segment.stem.rsplit("_", 1)[1])
+        for segment in existing_segments
+        if segment.stem.rsplit("_", 1)[1].isdigit()
+    ]
+    if (
+        len(existing_indices) != len(existing_segments)
+        or existing_indices != list(range(len(existing_indices)))
+        or len(existing_indices) > len(chunks)
+    ):
+        raise RuntimeError(
+            "Existing generated segments do not match this adaptive segment plan. "
+            f"Review {videos_dir} before resuming."
+        )
     resume_from = len(existing_segments)
     
     if resume_from > 0:
         print(f"Resuming from segment {resume_from}")
-        for seg in existing_segments:
-            generated_videos.append(str(seg))
+        generated_videos.extend(
+            os.path.join(videos_dir, f"segment_{index:04d}.mp4")
+            for index in range(resume_from)
+        )
     
     # Generate each segment
     print(f"\n[2/4] Generating {len(chunks)} video segments...\n")
     
-    for i, (audio_chunk, audio_start) in enumerate(chunks):
+    for i, chunk in enumerate(chunks):
         
         if i < resume_from:
             continue
@@ -909,10 +1038,22 @@ def main():
             print(f"\nSegment {i+1}/{len(chunks)} (STABLE)")
             print(f"  Frame: {os.path.basename(first_image)}")
         
-        print(f"  Audio: {os.path.basename(audio_chunk)}")
+        audio_chunk = chunk["audio_chunk"]
+        conditioning_audio = chunk["conditioning_audio"]
+        print(
+            f"  Source interval: {chunk['start']:.3f}s - {chunk['end']:.3f}s "
+            f"({chunk['duration']:.3f}s)"
+        )
+        print(
+            f"  Speaker: {chunk['speaker']} | "
+            f"Animation: {chunk['animation_mode']}"
+        )
         
-        # Get audio duration for this chunk
         audio_duration = get_audio_duration(audio_chunk)
+        if audio_duration > MAX_SEGMENT_SECONDS + 1e-3:
+            raise RuntimeError(
+                f"Audio segment {i} exceeds the {MAX_SEGMENT_SECONDS:g}s limit."
+            )
         
         seed_1 = FIXED_SEED
         seed_2 = FIXED_SEED + i
@@ -923,7 +1064,7 @@ def main():
         # Upload files
         first_img_name = upload_file_to_comfyui(first_image)
         last_img_name = upload_file_to_comfyui(last_image)
-        audio_name = upload_file_to_comfyui(audio_chunk)
+        audio_name = upload_file_to_comfyui(conditioning_audio)
         
         # Build workflow
         workflow = build_fl2v_workflow(
@@ -951,12 +1092,26 @@ def main():
         print(f"  Saved: {local_seg}")
     
     # Concatenate all segments
-    print(f"\n[3/4] Stitching {len(generated_videos)} segments...")
+    print(f"\n[3/5] Stitching {len(generated_videos)} segments...")
     concat_videos(generated_videos, output)
+
+    aligned_output = os.path.join(
+        args.output_dir,
+        args.run_name,
+        "final_aligned.mp4",
+    )
+    print("\n[4/5] Aligning generated clips to the planned timeline...")
+    align_animation_segments(
+        segments=segment_plan,
+        segments_dir=videos_dir,
+        output=Path(aligned_output),
+        fps=FPS,
+    )
     
-    print("\n[4/4] DONE!\n")
+    print("\n[5/5] DONE!\n")
     print(f"Final video: {output}")
-    print(f"Duration: {get_audio_duration(args.audio):.1f} seconds")
+    print(f"Timeline-aligned video: {aligned_output}")
+    print(f"Planned audio duration: {get_audio_duration(args.audio):.3f} seconds")
 
 if __name__ == "__main__":
     main()

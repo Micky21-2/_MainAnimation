@@ -14,10 +14,10 @@ What it does to the narration audio:
                        --keep-pause-sec gap (or fully out if 0).
 
 What it does to the reference video:
-  - Cuts out EXACTLY the same time ranges that were removed from the audio,
-    so every timestamp in the processed video still lines up with the
-    processed audio, frame-accurate. This is what everything downstream
-    (slide timeline, demo clip extraction, talking-head sync) relies on.
+  - Cuts the same kept time ranges as the audio, shifted by --video-offset,
+    and aligns the output duration to the processed narration. This is what
+    everything downstream (slide timing, demo extraction, and animation)
+    relies on.
 
 Both cuts come from a single "cutlist" computed once from the audio, so the
 two outputs can never drift apart.
@@ -34,6 +34,7 @@ USAGE:
 import os
 import re
 import json
+import math
 import argparse
 import subprocess
 import tempfile
@@ -58,6 +59,53 @@ def get_duration(path: str) -> float:
     ]
     out = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True).stdout
     return float(json.loads(out)["format"]["duration"])
+
+
+def run_with_atomic_output(command, output_path):
+    output_dir = os.path.dirname(os.path.abspath(output_path))
+    extension = os.path.splitext(output_path)[1]
+    fd, temporary_path = tempfile.mkstemp(
+        prefix=".partial_",
+        suffix=extension,
+        dir=output_dir,
+    )
+    os.close(fd)
+    os.remove(temporary_path)
+    try:
+        run([*command, temporary_path])
+        os.replace(temporary_path, output_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+
+def build_video_keep_segments(
+    keep_segments,
+    video_offset,
+    video_duration,
+    coverage_tolerance=0.1,
+):
+    if not math.isfinite(video_offset) or video_offset < 0:
+        raise ValueError("video_offset must be a finite, non-negative number.")
+    if not math.isfinite(video_duration) or video_duration <= 0:
+        raise ValueError("video_duration must be greater than zero.")
+    if not keep_segments:
+        raise ValueError("The audio cutlist contains no kept segments.")
+
+    last_audio_end = keep_segments[-1][1]
+    required_video_end = video_offset + last_audio_end
+    if required_video_end > video_duration + coverage_tolerance:
+        raise ValueError(
+            "The reference video does not cover the full processed narration "
+            f"timeline: it ends at {video_duration:.3f}s, but the kept audio "
+            f"requires video through {required_video_end:.3f}s "
+            f"(video offset {video_offset:.3f}s)."
+        )
+
+    return [
+        (video_offset + start, min(video_offset + end, video_duration))
+        for start, end in keep_segments
+    ]
 
 
 # ============================================================
@@ -98,7 +146,7 @@ def enhance_audio(
         "-ar", "48000",
         output_audio,
     ]
-    run(cmd)
+    run_with_atomic_output(cmd[:-1], output_audio)
 
 
 # ============================================================
@@ -186,7 +234,15 @@ def build_keep_segments(duration, silences, keep_pause_sec, edge_pad_sec):
 # STEP 4: CUT AUDIO AND VIDEO USING THE SAME KEEP-SEGMENT LIST
 # ============================================================
 
-def cut_media(input_path, keep_segments, output_path, is_video, fade_sec=0.02):
+def cut_media(
+    input_path,
+    keep_segments,
+    output_path,
+    is_video,
+    fade_sec=0.02,
+    expected_duration=None,
+    output_fps=None,
+):
     """
     Cuts `input_path` down to exactly `keep_segments` and concatenates the
     pieces back together in one ffmpeg call (frame-accurate, single
@@ -222,9 +278,24 @@ def cut_media(input_path, keep_segments, output_path, is_video, fade_sec=0.02):
         f"{''.join(concat_inputs)}concat=n={n}:v={concat_v}:a={concat_a}[out]"
     )
 
+    if is_video and expected_duration is not None and output_fps is not None:
+        expected_frames = round(expected_duration * output_fps)
+        expected_duration = expected_frames / output_fps
+        filter_parts.append(
+            f"[out]fps={output_fps},"
+            f"tpad=stop_mode=clone:stop_duration={expected_duration},"
+            f"trim=end_frame={expected_frames},"
+            f"setpts=N/({output_fps}*TB)[final]"
+        )
+    elif is_video and expected_duration is not None:
+        filter_parts.append(
+            f"[out]tpad=stop_mode=clone:stop_duration={expected_duration},"
+            f"trim=duration={expected_duration}[final]"
+        )
+
     filter_complex = ";".join(filter_parts)
 
-    map_stream = "[out]"
+    map_stream = "[final]" if is_video and expected_duration is not None else "[out]"
 
     # Write the filter graph to a temp file rather than passing it
     # directly on the command line. Videos with many kept segments
@@ -250,16 +321,20 @@ def cut_media(input_path, keep_segments, output_path, is_video, fade_sec=0.02):
             "-i", input_path,
             "-filter_complex_script", filter_script_path,
             "-map", map_stream,
+            "-map_metadata", "-1",
+            "-map_chapters", "-1",
+            "-sn",
+            "-dn",
         ]
 
         if is_video:
             cmd += ["-an", "-c:v", "libx264", "-preset", "fast", "-crf", "18"]
+            if output_fps is not None:
+                cmd += ["-r", str(output_fps)]
         else:
             cmd += ["-c:a", "pcm_s16le", "-ar", "48000"]
 
-        cmd.append(output_path)
-
-        run(cmd)
+        run_with_atomic_output(cmd, output_path)
 
     finally:
         try:
@@ -286,6 +361,15 @@ def main():
 
     parser.add_argument("--processed-audio-out", required=True)
     parser.add_argument("--processed-video-out", required=True)
+    parser.add_argument(
+        "--video-offset",
+        type=float,
+        default=0.0,
+        help=(
+            "Video timestamp corresponding to narration time zero. "
+            "The default 0 assumes both recordings start together."
+        ),
+    )
 
     # --- pause detection / removal ---
     parser.add_argument(
@@ -329,6 +413,9 @@ def main():
     os.makedirs(os.path.dirname(os.path.abspath(args.processed_audio_out)), exist_ok=True)
     os.makedirs(os.path.dirname(os.path.abspath(args.processed_video_out)), exist_ok=True)
 
+    if not math.isfinite(args.video_offset) or args.video_offset < 0:
+        parser.error("--video-offset must be a finite, non-negative number.")
+
     enhanced_audio = os.path.join(args.output_dir, "narration_enhanced.wav")
 
     # --------------------------------------------------------
@@ -350,14 +437,7 @@ def main():
 
     print(f"  Narration duration: {audio_duration:.2f}s")
     print(f"  Reference video duration: {video_duration:.2f}s")
-
-    if abs(audio_duration - video_duration) > 1.0:
-        print(
-            "  WARNING: narration and reference video durations differ by "
-            f"{abs(audio_duration - video_duration):.2f}s. Pause cuts are computed "
-            "from the audio timeline -- if these two aren't already aligned at t=0, "
-            "the video cuts will be off."
-        )
+    print(f"  Video offset: {args.video_offset:.3f}s")
 
     # --------------------------------------------------------
     # 2. Detect long pauses
@@ -382,6 +462,11 @@ def main():
 
     kept_total = sum(e - s for s, e in keep_segments)
     removed_total = audio_duration - kept_total
+    video_keep_segments = build_video_keep_segments(
+        keep_segments,
+        args.video_offset,
+        video_duration,
+    )
 
     print(f"  Keeping {len(keep_segments)} segment(s)")
     print(f"  Original duration: {audio_duration:.2f}s")
@@ -391,6 +476,7 @@ def main():
     cutlist_report = {
         "source_audio": os.path.abspath(args.audio),
         "source_video": os.path.abspath(args.video),
+        "video_offset_sec": args.video_offset,
         "original_duration_sec": audio_duration,
         "processed_duration_sec": kept_total,
         "removed_sec": removed_total,
@@ -409,27 +495,37 @@ def main():
     print("\n[4/4] Cutting audio and video to the shared cutlist...")
 
     if len(keep_segments) == 1 and keep_segments[0] == (0.0, audio_duration):
-        # No cuts needed -- just carry the enhanced audio through and copy
-        # the video as-is (still re-encode video to keep output predictable).
         print("  No pauses removed. Audio: using enhanced version as-is.")
-        run(["ffmpeg", "-y", "-loglevel", "error", "-i", enhanced_audio, args.processed_audio_out])
-        print("  Video: copying through unchanged.")
-        run(["ffmpeg", "-y", "-loglevel", "error", "-i", args.video, "-an", "-c:v", "copy", args.processed_video_out])
+        run_with_atomic_output(
+            ["ffmpeg", "-y", "-loglevel", "error", "-i", enhanced_audio],
+            args.processed_audio_out,
+        )
     else:
         print("  Cutting audio...")
         cut_media(enhanced_audio, keep_segments, args.processed_audio_out, is_video=False)
 
-        # Video keep_segments are computed from the audio timeline; clamp
-        # against the video's own duration so we never request a range past
-        # the end of the (possibly shorter) source video.
-        video_keep_segments = [
-            (min(s, video_duration), min(e, video_duration))
-            for s, e in keep_segments
-        ]
-        video_keep_segments = [(s, e) for s, e in video_keep_segments if e - s > 0.02]
+    print("  Cutting video to the same keep segments and audio duration...")
+    cut_media(
+        args.video,
+        video_keep_segments,
+        args.processed_video_out,
+        is_video=True,
+        expected_duration=kept_total,
+        output_fps=24,
+    )
 
-        print("  Cutting video...")
-        cut_media(args.video, video_keep_segments, args.processed_video_out, is_video=True)
+    processed_audio_duration = get_duration(args.processed_audio_out)
+    processed_video_duration = get_duration(args.processed_video_out)
+    if abs(processed_audio_duration - kept_total) > 0.1:
+        raise RuntimeError(
+            "Processed narration duration does not match the cutlist: "
+            f"{processed_audio_duration:.3f}s vs {kept_total:.3f}s."
+        )
+    if abs(processed_video_duration - kept_total) > 0.25:
+        raise RuntimeError(
+            "Processed reference-video duration does not match the cutlist: "
+            f"{processed_video_duration:.3f}s vs {kept_total:.3f}s."
+        )
 
     print("\nDone.")
     print(f"  Processed audio -> {args.processed_audio_out}")

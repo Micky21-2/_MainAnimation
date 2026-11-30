@@ -8,6 +8,8 @@ Pipeline:
 
 0. Clean narration audio (denoise + remove long pauses) and cut the
    reference video to match, so audio/video stay frame-accurate in sync
+0.5. Run speaker verification or load a supplied speaker timeline
+0.75. Optionally crop the participant strip from the processed reference video
 1. Generate talking-head animation
 2. Generate transcript
 3. Detect slides
@@ -16,8 +18,9 @@ Pipeline:
 6. Add layout variation
 7. Composite final lecture video
 
-Every step after Phase 0 runs on the CLEANED audio/video, not the originals
-(pass --skip-audio-cleanup to opt out and use the raw files instead).
+Every step after Phase 0 runs on the cleaned audio and aligned reference video.
+With --skip-audio-cleanup, the original narration is retained while the
+reference video is still aligned and trimmed to its duration.
 
 Layout variation:
 
@@ -39,8 +42,12 @@ All side changes use 2.0s crossfades.
 import os
 import sys
 import time
+import math
+import tempfile
 import argparse
 import subprocess
+
+from speaker_segments import MAX_SEGMENT_SECONDS
 
 
 SCRIPT_DIR = os.path.dirname(
@@ -68,13 +75,95 @@ def format_duration(seconds):
     return f"{remaining_secs:.1f}s"
 
 
+def get_media_duration(path):
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=noprint_wrappers=1:nokey=1",
+            path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return float(result.stdout.strip())
+
+
+def align_reference_video(video_path, audio_duration, video_offset, output_path):
+    video_duration = get_media_duration(video_path)
+    if not math.isfinite(audio_duration) or audio_duration <= 0:
+        raise ValueError("Narration duration must be a finite, positive number.")
+    if not math.isfinite(video_offset) or video_offset < 0:
+        raise ValueError("--video-offset must be a finite, non-negative number.")
+    required_end = video_offset + audio_duration
+    if required_end > video_duration + 0.1:
+        raise ValueError(
+            "The reference video does not cover the narration timeline: "
+            f"it ends at {video_duration:.3f}s, but the narration requires "
+            f"video through {required_end:.3f}s (video offset "
+            f"{video_offset:.3f}s)."
+        )
+
+    output_dir = os.path.dirname(os.path.abspath(output_path))
+    fd, temporary_path = tempfile.mkstemp(
+        prefix=".partial_",
+        suffix=os.path.splitext(output_path)[1],
+        dir=output_dir,
+    )
+    os.close(fd)
+    os.remove(temporary_path)
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-ss",
+                str(video_offset),
+                "-i",
+                video_path,
+                "-an",
+                "-vf",
+                (
+                    f"tpad=stop_mode=clone:stop_duration={audio_duration},"
+                    f"trim=duration={audio_duration},setpts=PTS-STARTPTS"
+                ),
+                "-c:v",
+                "libx264",
+                "-preset",
+                "fast",
+                "-crf",
+                "18",
+                temporary_path,
+            ],
+            check=True,
+        )
+        actual_duration = get_media_duration(temporary_path)
+        if abs(actual_duration - audio_duration) > 0.25:
+            raise RuntimeError(
+                "Aligned reference-video duration does not match narration: "
+                f"{actual_duration:.3f}s vs {audio_duration:.3f}s."
+            )
+        os.replace(temporary_path, output_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
+
+
 # ============================================================
 # RUN STEP
 # ============================================================
 
 def run_step(
     description,
-    cmd
+    cmd,
+    cwd=None
 ):
 
     print()
@@ -94,7 +183,8 @@ def run_step(
     step_start = time.monotonic()
 
     result = subprocess.run(
-        cmd
+        cmd,
+        cwd=cwd,
     )
 
     step_elapsed = (
@@ -194,6 +284,15 @@ def main():
         "--reference-video",
         required=True
     )
+    parser.add_argument(
+        "--video-offset",
+        type=float,
+        default=0.0,
+        help=(
+            "Video timestamp corresponding to narration time zero. "
+            "The default 0 assumes both recordings start together."
+        ),
+    )
 
     # --------------------------------------------------------
     # COMFYUI
@@ -235,7 +334,69 @@ def main():
     parser.add_argument(
         "--segment-secs",
         type=int,
-        default=20
+        default=25,
+        help="Maximum adaptive animation-segment duration (hard maximum: 25 seconds)"
+    )
+
+    parser.add_argument(
+        "--speaker-timeline",
+        default=None,
+        help=(
+            "Optional speaker-recognition JSON timeline for the original "
+            "narration audio. Use this instead of running recognition here."
+        )
+    )
+
+    parser.add_argument(
+        "--speaker-reference-start",
+        type=float,
+        default=None,
+        help=(
+            "Start of a verified professor-only interval in seconds on the "
+            "pause-removed narration timeline."
+        ),
+    )
+
+    parser.add_argument(
+        "--speaker-reference-end",
+        type=float,
+        default=None,
+        help=(
+            "End of a verified professor-only interval in seconds on the "
+            "pause-removed narration timeline."
+        ),
+    )
+
+    parser.add_argument(
+        "--professor-threshold",
+        type=float,
+        default=0.70,
+        help="Speaker similarity threshold for professor labels (default: 0.70).",
+    )
+
+    parser.add_argument(
+        "--uncertain-threshold",
+        type=float,
+        default=0.60,
+        help="Speaker similarity threshold below which a voice is other (default: 0.60).",
+    )
+
+    # --------------------------------------------------------
+    # OPTIONAL REFERENCE-VIDEO CROP
+    # --------------------------------------------------------
+
+    parser.add_argument(
+        "--crop-video",
+        choices=("yes", "no"),
+        default="no",
+        help="Crop a fixed participant strip from the right of the reference video (default: no).",
+    )
+
+    parser.add_argument(
+        "--video-crop-right-px",
+        type=int,
+        default=250,
+        help="Pixels to remove from the right edge when --crop-video yes (default: 250).",
     )
 
     # --------------------------------------------------------
@@ -482,6 +643,34 @@ def main():
 
     args = parser.parse_args()
 
+    if args.segment_secs <= 0 or args.segment_secs > MAX_SEGMENT_SECONDS:
+        parser.error(
+            f"--segment-secs must be between 1 and {MAX_SEGMENT_SECONDS:g} seconds."
+        )
+    if not math.isfinite(args.video_offset) or args.video_offset < 0:
+        parser.error("--video-offset must be a finite, non-negative number.")
+    if args.speaker_timeline and not os.path.exists(args.speaker_timeline):
+        raise FileNotFoundError(f"Speaker timeline not found: {args.speaker_timeline}")
+    has_reference_start = args.speaker_reference_start is not None
+    has_reference_end = args.speaker_reference_end is not None
+    if has_reference_start != has_reference_end:
+        parser.error(
+            "--speaker-reference-start and --speaker-reference-end must be provided together."
+        )
+    if args.speaker_timeline and has_reference_start:
+        parser.error(
+            "Use either --speaker-timeline or speaker reference start/end, not both."
+        )
+    if not 0 <= args.uncertain_threshold < args.professor_threshold <= 1:
+        parser.error(
+            "Thresholds must satisfy 0 <= --uncertain-threshold "
+            "< --professor-threshold <= 1."
+        )
+    if args.crop_video == "yes" and (
+        args.video_crop_right_px < 2 or args.video_crop_right_px % 2
+    ):
+        parser.error("--video-crop-right-px must be a positive even number.")
+
     # ========================================================
     # DIRECTORIES
     # ========================================================
@@ -558,6 +747,16 @@ def main():
         "timeline.json"
     )
 
+    generated_speaker_timeline = os.path.join(
+        work_dir,
+        "speaker_timeline.json"
+    )
+
+    cropped_reference_video = os.path.join(
+        audio_process_dir,
+        "reference_cropped.mp4"
+    )
+
     varied_timeline_json = os.path.join(
         work_dir,
         "timeline_varied.json"
@@ -570,7 +769,7 @@ def main():
 
     final_animation = os.path.join(
         output_dir,
-        "final.mp4"
+        "final_aligned.mp4"
     )
 
     final_lecture = os.path.join(
@@ -602,11 +801,18 @@ def main():
 
         print(
             "\nSkipping audio cleanup (--skip-audio-cleanup). "
-            "Using original narration/reference video."
+            "Using original narration and aligning the reference video."
         )
 
         narration_for_pipeline = args.narration
-        reference_video_for_pipeline = args.reference_video
+        os.makedirs(audio_process_dir, exist_ok=True)
+        align_reference_video(
+            args.reference_video,
+            get_media_duration(args.narration),
+            args.video_offset,
+            processed_reference_video,
+        )
+        reference_video_for_pipeline = processed_reference_video
 
     else:
 
@@ -637,6 +843,9 @@ def main():
 
             "--processed-video-out",
             processed_reference_video,
+
+            "--video-offset",
+            str(args.video_offset),
 
             "--pause-threshold-db",
             str(args.pause_threshold_db),
@@ -671,6 +880,98 @@ def main():
 
     # Everything downstream uses the CLEANED, IN-SYNC audio/video --
     # never the original args.narration / args.reference_video directly.
+
+    # ========================================================
+    # PHASE 0.5
+    # SPEAKER VERIFICATION
+    # ========================================================
+
+    speaker_timeline_for_pipeline = args.speaker_timeline
+    speaker_timeline_uses_processed_audio = False
+
+    if has_reference_start:
+        voice_processing_dir = os.path.abspath(
+            os.path.join(SCRIPT_DIR, "..", "..", "voice_processing")
+        )
+        voice_python = os.path.join(
+            voice_processing_dir,
+            ".venv",
+            "Scripts" if os.name == "nt" else "bin",
+            "python.exe" if os.name == "nt" else "python",
+        )
+        speaker_module = os.path.join(
+            voice_processing_dir,
+            "speaker_recognition",
+            "main.py",
+        )
+        if not os.path.isfile(voice_python):
+            raise FileNotFoundError(
+                "Speaker-recognition Python environment not found: "
+                f"{voice_python}. Set up voice_processing\\requirements.txt first."
+            )
+        if not os.path.isfile(speaker_module):
+            raise FileNotFoundError(
+                f"Speaker-recognition module not found: {speaker_module}"
+            )
+
+        speaker_cmd = [
+            voice_python,
+            "-m",
+            "speaker_recognition.main",
+            "--audio",
+            os.path.abspath(narration_for_pipeline),
+            "--reference-start",
+            str(args.speaker_reference_start),
+            "--reference-end",
+            str(args.speaker_reference_end),
+            "--professor-threshold",
+            str(args.professor_threshold),
+            "--uncertain-threshold",
+            str(args.uncertain_threshold),
+            "--output",
+            os.path.abspath(generated_speaker_timeline),
+        ]
+        run_step(
+            "Verify professor speaker using pause-removed narration",
+            speaker_cmd,
+            cwd=voice_processing_dir,
+        )
+        speaker_timeline_for_pipeline = generated_speaker_timeline
+        speaker_timeline_uses_processed_audio = True
+    elif speaker_timeline_for_pipeline:
+        print(
+            "\nUsing the supplied speaker timeline after audio cleanup: "
+            f"{speaker_timeline_for_pipeline}"
+        )
+    else:
+        print(
+            "\nSpeaker verification skipped. Supply --speaker-reference-start "
+            "and --speaker-reference-end or --speaker-timeline to enable it."
+        )
+
+    # ========================================================
+    # PHASE 0.75
+    # OPTIONAL PARTICIPANT-PANEL CROP
+    # ========================================================
+
+    if args.crop_video == "yes":
+        crop_cmd = [
+            sys.executable,
+            os.path.join(SCRIPT_DIR, "crop_reference_video.py"),
+            "--input",
+            reference_video_for_pipeline,
+            "--output",
+            cropped_reference_video,
+            "--right-px",
+            str(args.video_crop_right_px),
+        ]
+        run_step(
+            "Crop participant panel from the right side of the reference video",
+            crop_cmd,
+        )
+        reference_video_for_pipeline = cropped_reference_video
+    else:
+        print("\nReference-video participant crop disabled (--crop-video no).")
 
     # ========================================================
     # PHASE 1
@@ -732,6 +1033,23 @@ def main():
             "--prompt",
             args.prompt
         ]
+
+    if speaker_timeline_for_pipeline:
+        ltx_cmd += [
+            "--speaker-timeline",
+            speaker_timeline_for_pipeline,
+            "--source-audio",
+            (
+                narration_for_pipeline
+                if speaker_timeline_uses_processed_audio
+                else args.narration
+            ),
+        ]
+        if not args.skip_audio_cleanup and not speaker_timeline_uses_processed_audio:
+            ltx_cmd += [
+                "--speaker-cutlist",
+                os.path.join(audio_process_dir, "cutlist.json"),
+            ]
 
     run_step(
         "Generate talking-head animation",

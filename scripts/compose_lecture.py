@@ -43,8 +43,11 @@ The original talking-head audio is attached at the end.
 import os
 import json
 import shutil
+import tempfile
 import argparse
 import subprocess
+import cv2
+import numpy as np
 
 
 # COMMAND RUNNER
@@ -87,6 +90,55 @@ def get_video_duration(path):
     return float(
         info["format"]["duration"]
     )
+
+
+def get_stream_types(path):
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_type",
+            "-of",
+            "json",
+            path,
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    info = json.loads(result.stdout)
+    return {stream["codec_type"] for stream in info.get("streams", [])}
+
+
+def run_with_atomic_output(cmd, output_path, expected_duration):
+    output_dir = os.path.dirname(os.path.abspath(output_path))
+    fd, temporary_path = tempfile.mkstemp(
+        prefix=".partial_",
+        suffix=os.path.splitext(output_path)[1],
+        dir=output_dir,
+    )
+    os.close(fd)
+    os.remove(temporary_path)
+    try:
+        run([*cmd, temporary_path])
+        stream_types = get_stream_types(temporary_path)
+        if not {"video", "audio"}.issubset(stream_types):
+            raise RuntimeError(
+                "Composed lecture must contain both video and audio streams; "
+                f"found {sorted(stream_types)}."
+            )
+        actual_duration = get_video_duration(temporary_path)
+        if abs(actual_duration - expected_duration) > 0.25:
+            raise RuntimeError(
+                "Composed lecture duration does not match narration: "
+                f"{actual_duration:.3f}s vs {expected_duration:.3f}s."
+            )
+        os.replace(temporary_path, output_path)
+    finally:
+        if os.path.exists(temporary_path):
+            os.remove(temporary_path)
 
 
 # TIMELINE LOADER
@@ -289,9 +341,47 @@ def load_composite_timeline(
         key=lambda e: e["start"]
     )
 
+    # Validate timeline continuity (detect missing gaps that cause audio desync)
+    for i in range(len(normalized) - 1):
+        curr_end = normalized[i]["start"] + normalized[i]["duration"]
+        next_start = normalized[i + 1]["start"]
+        gap = next_start - curr_end
+        if gap > 0.05:
+            raise ValueError(
+                f"Timeline gap detected between entry {i} (ends at {curr_end:.2f}s) "
+                f"and entry {i + 1} (starts at {next_start:.2f}s): missing {gap:.2f}s! "
+                f"Concatenating segments with gaps will cause audio-video desync."
+            )
+        elif gap < -0.05:
+            raise ValueError(
+                f"Timeline entries {i} and {i + 1} overlap by {-gap:.2f}s. "
+                "The compositor concatenates entries and cannot preserve "
+                "overlapping timeline intervals."
+            )
+
+    timeline_end = (
+        normalized[-1]["start"] + normalized[-1]["duration"]
+    )
+    duration_delta = total_duration - timeline_end
+    if abs(duration_delta) > 1.0:
+        raise ValueError(
+            f"Timeline ends at {timeline_end:.3f}s, but the narration ends at "
+            f"{total_duration:.3f}s."
+        )
+    normalized[-1]["duration"] += duration_delta
+    if normalized[-1]["duration"] <= 0:
+        raise ValueError("Timeline's final entry has no duration after alignment.")
+
+    timeline_total = sum(e["duration"] for e in normalized)
+    if abs(timeline_total - total_duration) > 0.05:
+        raise ValueError(
+            f"Timeline duration is {timeline_total:.3f}s; expected "
+            f"{total_duration:.3f}s."
+        )
+
     print(
         f"  Normalized timeline entries: "
-        f"{len(normalized)}"
+        f"{len(normalized)} (total duration: {timeline_total:.2f}s)"
     )
 
     return normalized
@@ -401,17 +491,76 @@ def cover_filter(
     )
 
 
+# PREPARE SLIDE IMAGE
+#
+# Detects and crops embedded pillarbox/letterbox black bars from slide
+# images and determines matching background color ('white' or 'black').
+
+def prepare_slide_image(
+    image_path,
+    work_dir=None
+):
+    if not image_path or not os.path.exists(image_path):
+        return image_path, "white"
+
+    try:
+        img = cv2.imread(image_path)
+        if img is None:
+            return image_path, "white"
+
+        h, w = img.shape[:2]
+        gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        row_mask = (gray > 15).mean(axis=1) > 0.01
+        col_mask = (gray > 15).mean(axis=0) > 0.01
+
+        if not np.any(row_mask) or not np.any(col_mask):
+            return image_path, "black"
+
+        y_min, y_max = np.where(row_mask)[0][[0, -1]]
+        x_min, x_max = np.where(col_mask)[0][[0, -1]]
+
+        # Sample background color from non-black slide content corners
+        corner_bgr = img[min(y_min + 10, h - 1), min(x_min + 10, w - 1)]
+        bg_color = "white" if corner_bgr.mean() > 128 else "black"
+
+        # Check if black borders exist (> 8px)
+        if x_min > 8 or y_min > 8 or (w - 1 - x_max) > 8 or (h - 1 - y_max) > 8:
+            crop_w = int(x_max + 1 - x_min)
+            crop_h = int(y_max + 1 - y_min)
+            crop_w -= crop_w % 2
+            crop_h -= crop_h % 2
+            cropped = img[y_min:y_min+crop_h, x_min:x_min+crop_w]
+
+            if work_dir:
+                clean_dir = os.path.join(work_dir, "clean_slides")
+                os.makedirs(clean_dir, exist_ok=True)
+                clean_path = os.path.join(clean_dir, os.path.basename(image_path))
+                cv2.imwrite(clean_path, cropped)
+                return clean_path, bg_color
+            else:
+                clean_path = image_path + ".clean.png"
+                cv2.imwrite(clean_path, cropped)
+                return clean_path, bg_color
+
+        return image_path, bg_color
+
+    except Exception as e:
+        print(f"  Warning in prepare_slide_image for {image_path}: {e}")
+        return image_path, "white"
+
+
 # FIT FILTER
 #
 # Fits the complete image inside the requested area
-# without cropping it.
+# without cropping it, filling any extra padding with the matching background color.
 
 def fit_filter(
     width,
     height,
     fps,
     input_label,
-    output_label
+    output_label,
+    bg_color="white"
 ):
 
     return (
@@ -420,7 +569,8 @@ def fit_filter(
         f"force_original_aspect_ratio=decrease,"
         f"pad={width}:{height}:"
         f"(ow-iw)/2:"
-        f"(oh-ih)/2,"
+        f"(oh-ih)/2:"
+        f"color={bg_color},"
         f"setsar=1,"
         f"setpts=PTS-STARTPTS,"
         f"fps={fps}"
@@ -436,7 +586,8 @@ def character_fit_filter(
     fps,
     input_label,
     output_label,
-    character_scale=0.78
+    character_scale=0.78,
+    bg_color="white"
 ):
     """
     Fit the complete talking-head frame into the canvas.
@@ -477,7 +628,7 @@ def character_fit_filter(
         f"pad={width}:{height}:"
         f"(ow-iw)/2:"
         f"(oh-ih)/2:"
-        f"color=black,"
+        f"color={bg_color},"
         f"setsar=1,"
         f"setpts=PTS-STARTPTS,"
         f"fps={fps}"
@@ -499,7 +650,8 @@ def render_layout_clip(
     th_width,
     slide_width,
     image=None,
-    side="left"
+    side="left",
+    work_dir=None
 ):
 
     # FULL-SCREEN CHARACTER
@@ -528,7 +680,8 @@ def render_layout_clip(
             fps,
             "0:v",
             "out",
-            character_scale=0.78
+            character_scale=0.78,
+            bg_color="white"
         )
 
         cmd += [
@@ -566,6 +719,11 @@ def render_layout_clip(
                 "slide_full requires an image."
             )
 
+        clean_image, bg_color = prepare_slide_image(
+            image,
+            work_dir
+        )
+
         cmd = [
             "ffmpeg",
             "-y",
@@ -579,15 +737,16 @@ def render_layout_clip(
             str(duration),
 
             "-i",
-            image,
+            clean_image,
         ]
 
-        filt = cover_filter(
+        filt = fit_filter(
             width,
             height,
             fps,
             "0:v",
-            "out"
+            "out",
+            bg_color=bg_color
         )
 
         cmd += [
@@ -625,6 +784,11 @@ def render_layout_clip(
                 "slide requires an image."
             )
 
+        clean_image, _ = prepare_slide_image(
+            image,
+            work_dir
+        )
+
         cmd = [
             "ffmpeg",
             "-y",
@@ -649,7 +813,7 @@ def render_layout_clip(
             str(duration),
 
             "-i",
-            image,
+            clean_image,
         ]
 
         filt = ""
@@ -667,7 +831,8 @@ def render_layout_clip(
             height,
             fps,
             "1:v",
-            "sl"
+            "sl",
+            bg_color="white"
         )
 
         if side == "right":
@@ -766,7 +931,8 @@ def render_segment(
             side=entry.get(
                 "side",
                 "left"
-            )
+            ),
+            work_dir=work_dir
         )
 
     # FULL-SCREEN SLIDE
@@ -784,7 +950,8 @@ def render_segment(
             fps,
             th_width,
             slide_width,
-            image=entry["image"]
+            image=entry["image"],
+            work_dir=work_dir
         )
 
     # FULL-SCREEN CHARACTER
@@ -801,7 +968,8 @@ def render_segment(
             height,
             fps,
             th_width,
-            slide_width
+            slide_width,
+            work_dir=work_dir
         )
 
     # DEMO
@@ -901,7 +1069,8 @@ def render_segment(
             side=from_desc.get(
                 "side",
                 "left"
-            )
+            ),
+            work_dir=work_dir
         )
 
         # NEW LAYOUT
@@ -923,7 +1092,8 @@ def render_segment(
             side=to_desc.get(
                 "side",
                 "left"
-            )
+            ),
+            work_dir=work_dir
         )
 
         # CROSSFADE
@@ -1194,7 +1364,11 @@ def attach_audio_and_subtitles(
         output_path
     ]
 
-    run(cmd)
+    run_with_atomic_output(
+        cmd[:-1],
+        output_path,
+        get_video_duration(narration_source),
+    )
 
 
 # MAIN
@@ -1324,14 +1498,28 @@ def main():
         "Reading talking-head video duration..."
     )
 
-    total_duration = get_video_duration(
+    talking_head_duration = get_video_duration(
         args.talking_head
     )
 
     print(
         f"  Duration: "
-        f"{total_duration:.3f}s"
+        f"{talking_head_duration:.3f}s"
     )
+
+    narration_path = args.audio or args.talking_head
+    if args.audio and not os.path.exists(args.audio):
+        raise FileNotFoundError(f"Narration audio not found: {args.audio}")
+    if "audio" not in get_stream_types(narration_path):
+        raise ValueError(f"No audio stream found in narration source: {narration_path}")
+    if "video" not in get_stream_types(args.talking_head):
+        raise ValueError(f"No video stream found in talking-head video: {args.talking_head}")
+    total_duration = get_video_duration(narration_path)
+    if abs(talking_head_duration - total_duration) > max(0.1, 1 / args.fps):
+        raise ValueError(
+            "Talking-head video and narration durations do not match: "
+            f"{talking_head_duration:.3f}s vs {total_duration:.3f}s."
+        )
 
     # Timeline
 
@@ -1578,7 +1766,7 @@ def main():
 
     print(
         f"Output: {args.output}"
-    )
+     )
 
 
 if __name__ == "__main__":
