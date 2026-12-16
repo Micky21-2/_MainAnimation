@@ -6,7 +6,7 @@ Pipeline Architecture:
 - Segment 1: Image1 (first) -> Image2 (last) + one adaptive audio interval
 - Later segments: Image2 (first) -> Image2 (last) + one adaptive audio interval
 - ...
-- No audio segment is longer than 25 seconds
+- No audio segment is longer than 20 seconds
 
 Result: Smooth first transition, then stable Image2 throughout rest of presentation.
 
@@ -848,8 +848,11 @@ def main():
     parser.add_argument(
         "--segment-secs",
         type=int,
-        default=25,
-        help="Maximum audio segment duration in seconds (hard maximum: 25)"
+        default=int(MAX_SEGMENT_SECONDS),
+        help=(
+            "Maximum audio segment duration in seconds "
+            f"(hard maximum: {MAX_SEGMENT_SECONDS:g})"
+        )
     )
     parser.add_argument(
         "--speaker-timeline",

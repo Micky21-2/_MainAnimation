@@ -334,8 +334,11 @@ def main():
     parser.add_argument(
         "--segment-secs",
         type=int,
-        default=25,
-        help="Maximum adaptive animation-segment duration (hard maximum: 25 seconds)"
+        default=int(MAX_SEGMENT_SECONDS),
+        help=(
+            "Maximum adaptive animation-segment duration "
+            f"(hard maximum: {MAX_SEGMENT_SECONDS:g} seconds)"
+        )
     )
 
     parser.add_argument(
